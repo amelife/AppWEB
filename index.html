@@ -2052,7 +2052,7 @@
             <option value="zero">Sin stock</option>
           </select>
           <button class="btn btn-outline" onclick="exportInventario()">⬇ Exportar</button>
-          <button class="btn btn-primary" onclick="openModal('modalItem')">+ Agregar ítem</button>
+          <button class="btn btn-primary" onclick="openNuevoItem()">+ Agregar ítem</button>
         </div>
         <div class="table-container">
           <table class="data-table" id="invTable">
@@ -3964,7 +3964,7 @@ const ACCIONES_SUPABASE = new Set([
   'getCotizaciones', 'getCotizacion', 'saveCotizacion', 'updateCotizacion',
   'actualizarEstadoCotizacion', 'deleteCotizacion',
   'getInventario', 'getPriceBook', 'getItemsSinWH',
-  'addItem', 'deleteItem', 'ajustarStockItem', 'asignarWHBulk',
+  'addItem', 'updateItem', 'deleteItem', 'ajustarStockItem', 'asignarWHBulk',
   'getClientes', 'getClientesRecientes', 'buscarClientes',
   'addCliente', 'deleteCliente', 'eliminarClientesBulk', 'updateClientesBulk',
   // Las de correo siguen en Apps Script, pero reciben los datos desde
@@ -4543,7 +4543,11 @@ function switchDeposito(dep, el) {
 
 // ── Render inventario actualizado con depósito ─────────────
 function renderInventario(data) {
-  const rows  = data || INVENTARIO;
+  // Sin lista explícita se respeta lo que hay en el buscador y los
+  // filtros: antes, guardar o borrar redibujaba TODO y la búsqueda
+  // desaparecía aunque el texto siguiera escrito.
+  if (!data) { filterInventario(); return; }
+  const rows  = data;
   const tbody = document.getElementById('invBody');
   const statusMap   = { ok:'badge-green', low:'badge-warning', zero:'badge-danger' };
   const statusLabel = { ok:'OK', low:'Stock bajo', zero:'Sin stock' };
@@ -4555,7 +4559,7 @@ function renderInventario(data) {
     const lugar  = item.notas || item.lugar || '';
     return `<tr>
       <td class="pn">${item.pn || '—'}</td>
-      <td style="max-width:240px;white-space:normal;font-size:12px">${item.desc}</td>
+      <td style="max-width:240px;white-space:normal;font-size:12px">${item.desc || ''}</td>
       <td><span class="badge" style="background:${color}20;color:${color};font-weight:700">${dep||'—'}</span></td>
       <td>${item.costo ? '$'+Number(item.costo).toLocaleString() : '—'}</td>
       <td><b>${item.stock}</b></td>
@@ -4567,7 +4571,7 @@ function renderInventario(data) {
         <button class="tbl-txt" onclick="invCopiar('${item.id}')" title="Con los asteriscos de WhatsApp">WhatsApp</button>
         <button class="tbl-txt" onclick="invCopiarMail('${item.id}')" title="Con negrita de verdad, para el correo">Correo</button>
         <button class="tbl-txt" onclick="openEditItem('${item.id}')" title="Editar">Editar</button>
-        <button class="tbl-txt peligro" onclick="confirmDeleteItem('${item.id}','${item.pn}')" title="Eliminar">Borrar</button>
+        <button class="tbl-txt peligro" onclick="confirmDeleteItem('${item.id}')" title="Eliminar">Borrar</button>
       </td>
     </tr>`;
   }).join('');
@@ -4817,7 +4821,7 @@ function filterInventario() {
   const filtered = INVENTARIO.filter(i => {
     const dep      = (i.deposito||'').toUpperCase();
     const matchDep = depositoActivo === 'TODOS' || dep === depositoActivo;
-    const matchQ   = !q || String(i.pn).toLowerCase().includes(q) || String(i.desc).toLowerCase().includes(q) || String(i.wh||'').toLowerCase().includes(q);
+    const matchQ   = !q || String(i.pn||'').toLowerCase().includes(q) || String(i.desc||'').toLowerCase().includes(q) || String(i.wh||'').toLowerCase().includes(q);
     const matchProv= !prov || i.prov === prov;
     const matchStk = !stk || i.estado === stk;
     return matchDep && matchQ && matchProv && matchStk;
@@ -5927,6 +5931,28 @@ const SUPABASE_HANDLERS = {
       deposito:  d.deposito || null
     });
     return { id: r[0].id, estado: r[0].estado };
+  },
+
+  // Editar un ítem. Faltaba acá: la edición seguía viajando a la
+  // planilla de Google, que la app ya no lee, y por eso los cambios
+  // "no aparecían". Sólo se tocan los campos que vienen; uno que viene
+  // vacío SÍ se borra (para poder limpiar el PN, el WH o el lote).
+  updateItem: async (params) => {
+    const d = params.data || {};
+    const patch = {};
+    const texto = (k, col) => { if (d[k] !== undefined) patch[col || k] = String(d[k]).trim() || null; };
+    const num   = (k)      => { if (d[k] !== undefined) patch[k] = Number(d[k]) || 0; };
+    texto('pn'); texto('desc', 'descrip'); texto('prov');
+    texto('wh'); texto('tracking'); texto('lote'); texto('venc');
+    texto('notas'); texto('deposito');
+    num('lista'); num('costo');
+    if (d.stock !== undefined) {
+      patch.stock  = Math.max(0, Number(d.stock) || 0);
+      patch.estado = invEstado(patch.stock);
+    }
+    const r = await sbReq('PATCH', 'inventario?id=eq.' + encodeURIComponent(params.id), patch);
+    if (!r || !r.length) throw new Error('Ítem no encontrado');
+    return invDesdeFila(r[0]);
   },
 
   deleteItem: async (params) => {
@@ -8138,8 +8164,9 @@ function saveItem() {
     lote:  document.getElementById('invLote').value.trim(),
     venc:  document.getElementById('invVenc').value,
   };
-  if (!data.pn || !data.desc) {
-    showToast('PN y descripción son requeridos', 'error');
+  // El PN es opcional: hay equipos que no lo tienen o no se conoce.
+  if (!data.desc) {
+    showToast('Falta la descripción', 'error');
     return;
   }
   const editId = document.getElementById('modalItem').dataset.editId;
@@ -8161,8 +8188,8 @@ function saveItem() {
 function openEditItem(id) {
   const item = INVENTARIO.find(i => i.id === id);
   if (!item) return;
-  document.getElementById('invPN').value      = item.pn;
-  document.getElementById('invDesc').value    = item.desc;
+  document.getElementById('invPN').value      = item.pn || '';
+  document.getElementById('invDesc').value    = item.desc || '';
   document.getElementById('invProv').value    = item.prov;
   document.getElementById('invLista').value   = item.lista;
   document.getElementById('invCosto').value   = item.costo;
@@ -8175,8 +8202,20 @@ function openEditItem(id) {
   openModal('modalItem');
 }
 
-function confirmDeleteItem(id, pn) {
-  if (!confirm('¿Eliminar ' + pn + '?')) return;
+// Formulario limpio para un ítem nuevo. Antes "+ Agregar ítem" abría
+// el modal con lo último que se había editado, y guardar pisaba ESE
+// ítem en vez de crear uno.
+function openNuevoItem() {
+  ['invPN','invDesc','invLista','invCosto','invStock','invWH','invTracking','invLote','invVenc']
+    .forEach(k => { const el = document.getElementById(k); if (el) el.value = ''; });
+  document.getElementById('modalItem').dataset.editId = '';
+  openModal('modalItem');
+}
+
+function confirmDeleteItem(id) {
+  const it = INVENTARIO.find(i => i.id === id) || {};
+  const nombre = it.pn || it.desc || 'este ítem';
+  if (!confirm('¿Eliminar ' + nombre + '?')) return;
   api('deleteItem', { id }).then(r => {
     if (!r.ok) { showToast(r.error, 'error'); return; }
     INVENTARIO = INVENTARIO.filter(i => i.id !== id);
